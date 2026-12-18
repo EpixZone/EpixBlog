@@ -52,6 +52,20 @@
 				"demo",
 				"modified"
 			]
+		},
+		"users/content\\.json$": {
+			"to_keyvalue": [
+				"posting_xid"
+			]
+		},
+		"users/[^/]+/posts\\.json$": {
+			"to_table": [
+				{
+					"node": "post",
+					"table": "xid_post"
+				}
+			],
+			"fold_crdt": "post"
 		}
 	},
 	"tables": {
@@ -155,10 +169,38 @@
 				"CREATE INDEX post_vote_json_id ON post_vote(post_id)"
 			],
 			"schema_changed": 1426195826
+		},
+		"xid_post": {
+			"cols": [
+				[
+					"post_id",
+					"INTEGER"
+				],
+				[
+					"title",
+					"TEXT"
+				],
+				[
+					"body",
+					"TEXT"
+				],
+				[
+					"date_published",
+					"INTEGER"
+				],
+				[
+					"json_id",
+					"INTEGER REFERENCES json (json_id)"
+				]
+			],
+			"indexes": [
+				"CREATE UNIQUE INDEX xid_post_uri ON xid_post(json_id, post_id)"
+			],
+			"schema_changed": 1797630000
 		}
 	},
 	"feeds": {
-		"Comments": "SELECT 'comment' AS type, date_added, post.title AS title, keyvalue.value || ': ' || comment.body AS body, '?Post:' || comment.blog_post_id || '#Comments' AS url FROM comment LEFT JOIN json USING (json_id) LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') LEFT JOIN post ON (comment.blog_post_id = post.post_id)",
-		"Posts": "SELECT post_id AS event_uri, 'post' AS type, date_published AS date_added, title AS title, body AS body, '?Post:' || post_id AS url FROM post"
+		"Comments": "SELECT 'comment' AS type, date_added, post.title AS title, keyvalue.value || ': ' || comment.body AS body, '?Post:' || comment.blog_post_id || '#Comments' AS url FROM comment LEFT JOIN json USING (json_id) LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') JOIN (SELECT post.*, NULL AS posting_xid FROM post UNION ALL SELECT p.*, substr(j.directory, 7) AS posting_xid FROM xid_post AS p JOIN json AS j USING (json_id) WHERE j.file_name = 'posts.json' AND j.directory = 'users/' || (SELECT value FROM keyvalue JOIN json USING (json_id) WHERE directory = 'users' AND file_name = 'content.json' AND key = 'posting_xid') AND p.post_id BETWEEN 1 AND 9007199254740991 AND p.title IS NOT NULL AND p.body IS NOT NULL AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = p.post_id)) AS post ON (comment.blog_post_id = post.post_id)",
+		"Posts": "SELECT post_id AS event_uri, 'post' AS type, date_published AS date_added, title AS title, body AS body, '?Post:' || post_id AS url FROM (SELECT post.*, NULL AS posting_xid FROM post UNION ALL SELECT p.*, substr(j.directory, 7) AS posting_xid FROM xid_post AS p JOIN json AS j USING (json_id) WHERE j.file_name = 'posts.json' AND j.directory = 'users/' || (SELECT value FROM keyvalue JOIN json USING (json_id) WHERE directory = 'users' AND file_name = 'content.json' AND key = 'posting_xid') AND p.post_id BETWEEN 1 AND 9007199254740991 AND p.title IS NOT NULL AND p.body IS NOT NULL AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = p.post_id)) AS post"
 	}
 }

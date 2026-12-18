@@ -289,8 +289,8 @@ input.text:focus, textarea:focus { border-color: var(--epix-focus); outline: non
 .left .avatar {
 	width: 72px; height: 72px; border-radius: 100%; display: block; object-fit: cover;
 }
-.blog-logo-controls, .blog-favicon-controls { margin: 12px 0; padding: 10px; border: 1px solid var(--epix-border); min-width: 0 }
-.blog-logo-controls:not([hidden]), .blog-favicon-controls:not([hidden]) { display: grid; gap: 8px; justify-items: start }
+.blog-author-controls, .blog-logo-controls, .blog-favicon-controls { margin: 12px 0; padding: 10px; border: 1px solid var(--epix-border); min-width: 0 }
+.blog-author-controls:not([hidden]), .blog-logo-controls:not([hidden]), .blog-favicon-controls:not([hidden]) { display: grid; gap: 8px; justify-items: start }
 .blog-logo-controls label, .blog-logo-file, .blog-favicon-controls label, .blog-favicon-file { display: block; max-width: 100% }
 .left h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.2px; margin-top: 16px; line-height: 1.3; overflow-wrap: anywhere }
 .left h1 a.nolink { display: inline-block; padding: 1px }
@@ -368,6 +368,16 @@ input.text:focus, textarea:focus { border-color: var(--epix-focus); outline: non
 
 .posts .new { display: none; order: -1; align-self: center; margin-bottom: 24px }
 .posts .new:active { transform: translateY(1px) }
+.posts .new-xid-post, .xid-composer { order: -1; margin-bottom: 24px; align-self: center; max-width: 100%; overflow-wrap: anywhere }
+.posts .new-xid-post[hidden], .xid-composer[hidden] { display: none }
+.xid-composer { width: 100% }
+.xid-composer fieldset { margin: 0; min-width: 0; border: 1px solid var(--epix-border); border-radius: 8px }
+.xid-composer label, .xid-composer output, .blog-author-controls label { display: block; width: 100%; margin: 8px 0 }
+.xid-composer input, .xid-composer textarea, .blog-author-controls input {
+ display: block; width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px;
+ border: 1px solid var(--epix-border); border-radius: 6px; font-size: 16px; color: inherit; background: transparent
+}
+.blog-author-controls output { overflow-wrap: anywhere }
 
 .notfound { text-align: center; margin-top: 96px; font-size: 22px; color: var(--epix-text-low) }
 
