@@ -32,16 +32,16 @@
   }
 
   class EpixFrame {
+    _target = null;
+    _nextId = 1;
+    _waitingCb = {};
+    _listeners = {};
+    _historyState = {};
+    _connected = false;
+    _ajaxKey = null;
+
     constructor(url) {
       this.url = url || null;
-      this._target = null;
-      this._wrapperNonce = null;
-      this._nextId = 1;
-      this._waitingCb = {};
-      this._listeners = {};
-      this._historyState = {};
-      this._connected = false;
-      this._ajaxKey = null;
 
       // For CoffeeScript compat  - waiting_cb accessible
       this.waiting_cb = this._waitingCb;
@@ -113,9 +113,8 @@
       if (cb) {
         this._send(message, cb);
       } else {
-        var self = this;
-        return new Promise(function (resolve, reject) {
-          self._send(message, null, resolve, reject);
+        return new Promise((resolve, reject) => {
+          this._send(message, null, resolve, reject);
         });
       }
     }
@@ -135,29 +134,19 @@
      * Log with [ClassName] prefix (replaces CoffeeScript Class.log).
      * Subclasses automatically get their own name, e.g. [EpixTalk].
      */
-    log() {
-      var args = ['[' + this.constructor.name + ']'];
-      for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
-      console.log.apply(console, args);
+    log(...args) {
+      console.log('[' + this.constructor.name + ']', ...args);
     }
 
-    logStart(name) {
+    logStart(name, ...args) {
       if (!this._logTimers) this._logTimers = {};
       this._logTimers[name] = Date.now();
-      if (arguments.length > 1) {
-        var args = [name];
-        for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
-        args.push('(started)');
-        this.log.apply(this, args);
-      }
+      if (args.length) this.log(name, ...args, '(started)');
     }
 
-    logEnd(name) {
-      var ms = Date.now() - (this._logTimers && this._logTimers[name] || 0);
-      var args = [name];
-      for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
-      args.push('(Done in ' + ms + 'ms)');
-      this.log.apply(this, args);
+    logEnd(name, ...args) {
+      const ms = Date.now() - (this._logTimers?.[name] || 0);
+      this.log(name, ...args, '(Done in ' + ms + 'ms)');
     }
 
     // ---------------------------------------------------------------------------
@@ -181,10 +170,9 @@
     }
 
     once(event, fn) {
-      var self = this;
-      var wrapper = function () {
-        self.off(event, wrapper);
-        fn.apply(self, arguments);
+      const wrapper = (...args) => {
+        this.off(event, wrapper);
+        fn.call(this, ...args);
       };
       return this.on(event, wrapper);
     }
@@ -497,8 +485,6 @@
      */
     monkeyPatchAjax() {
       if (this._ajaxKeyPromise != null) return this._ajaxKeyPromise;
-      var self = this;
-
       if (typeof window === 'undefined' || window.parent === window) {
         this._ajaxKeyPromise = Promise.resolve();
         return this._ajaxKeyPromise;
@@ -506,11 +492,11 @@
 
       // Resolves with the key, or null when it cannot be had (the request
       // then goes out unkeyed, exactly as without the patch).
-      var keyReady = this.cmd('wrapperGetAjaxKey').then(function (key) {
-        self._ajaxKey = key;
+      var keyReady = this.cmd('wrapperGetAjaxKey').then(key => {
+        this._ajaxKey = key;
         return key;
-      }, function (err) {
-        self.log('wrapperGetAjaxKey failed', err);
+      }, err => {
+        this.log('wrapperGetAjaxKey failed', err);
         return null;
       });
       this._ajaxKeyPromise = keyReady.then(function () {});
@@ -534,6 +520,8 @@
       }
 
       if (typeof XMLHttpRequest !== 'undefined') {
+        const getKey = () => this._ajaxKey;
+        const log = (...args) => this.log(...args);
         var proto = XMLHttpRequest.prototype;
         var realOpen = proto.open;
         var realSend = proto.send;
@@ -546,14 +534,15 @@
           this._epixDeferred = null;
           var u = keyable(url);
           if (u) {
-            if (self._ajaxKey != null) {
-              args[1] = withKey(u, self._ajaxKey);
+            const key = getKey();
+            if (key != null) {
+              args[1] = withKey(u, key);
             } else if (args.length < 3 || args[2] !== false) {
               // Async request before the key arrived: replay it once it does.
               this._epixDeferred = { open: args, url: u, headers: [] };
               return;
             } else {
-              self.log('Synchronous XHR before the ajax key arrived, sent without it:', url);
+              log('Synchronous XHR before the ajax key arrived, sent without it:', url);
             }
           }
           return realOpen.apply(this, args);
@@ -584,7 +573,7 @@
             realSend.apply(this, sendArgs);
           }).catch(function (err) {
             // send() already returned, so the caller cannot see this throw.
-            self.log('Deferred XHR could not be sent:', err);
+            log('Deferred XHR could not be sent:', err);
           });
         };
 
@@ -624,33 +613,77 @@
 
     _extractNonce() {
       if (typeof document === 'undefined') return null;
-      var match = document.location.href.match(/wrapper_nonce=([A-Za-z0-9]+)/);
+      var match = /wrapper_nonce=([A-Za-z0-9]+)/.exec(document.location.href);
       return match ? match[1] : null;
+    }
+
+    // Match the node's wrapper routes. The inner sandbox can have a null
+    // security origin, so derive the host from its URL, not window.origin.
+    static #wrapperOrigins(location) {
+      const url = new URL(location.href);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return [];
+
+      // Firefox also supports bare addresses. A loopback wrapper can use any
+      // of the node's three listener aliases on the content server's port.
+      const content = /^([^.]+)\.content\.epix$/.exec(url.hostname);
+      let hosts;
+      if (content) {
+        const label = content[1];
+        hosts = [label + '.epix'];
+        if (label.startsWith('epix1') && label.length > 20) hosts.push(label);
+      } else if (/^epix-epix1[a-z0-9]+\.localhost$/.test(url.hostname)) {
+        hosts = ['127.0.0.1', 'localhost', '[::1]'];
+      } else {
+        return [url.origin];
+      }
+
+      // Gecko may omit ancestorOrigins and the referrer policy can hide the parent.
+      const aliases = hosts.map(host => {
+        url.hostname = host;
+        return url.origin;
+      });
+      const parentOrigin = location.ancestorOrigins?.[0];
+      return aliases.includes(parentOrigin) ? [parentOrigin] : aliases;
     }
 
     _connect() {
       this._target = window.parent;
       this.target = this._target; // CoffeeScript compat
 
-      var self = this;
-      window.addEventListener('message', function (e) { self._onMessage(e); }, false);
+      this._wrapperOrigins = EpixFrame.#wrapperOrigins(window.location);
+      window.addEventListener('message', event => {
+        if (event.source !== this._target || !this._wrapperOrigins.includes(event.origin)) return;
+        if (this._wrapperOrigins.length > 1) this._wrapperOrigins = [event.origin];
+        this._onMessage(event);
+      });
 
       this._sendRaw({ cmd: 'innerReady', params: {} });
       this._connected = true;
 
-      // Scroll state: save on unload
-      window.addEventListener('beforeunload', function () {
-        self.history_state.scrollTop = window.pageYOffset || document.documentElement.scrollTop || 0;
-        void self._post('wrapperReplaceState', [self.history_state, null]);
+      window.addEventListener('beforeunload', () => {
+        this.history_state.scrollTop = window.pageYOffset || document.documentElement.scrollTop || 0;
+        void this._post('wrapperReplaceState', [this.history_state, null]);
       });
 
-      // Scroll state: restore on connect
-      this.cmd('wrapperGetState', {}, function (state) {
-        if (state) { self._historyState = state; self.history_state = state; }
-        if ((window.pageYOffset || 0) === 0 && state && state.scrollTop) {
+      void this.cmd('wrapperGetState', {}, state => {
+        if (state) { this._historyState = state; this.history_state = state; }
+        if ((window.pageYOffset || 0) === 0 && state?.scrollTop) {
           window.scroll(window.pageXOffset || 0, state.scrollTop);
         }
       });
+    }
+
+    _onResponse({ to, result }) {
+      if (!Object.hasOwn(this._waitingCb, to)) return;
+      const entry = this._waitingCb[to];
+      delete this._waitingCb[to];
+      if (entry.cb) {
+        entry.cb(result);
+      } else if (result?.error) {
+        entry.reject(result);
+      } else {
+        entry.resolve(result);
+      }
     }
 
     _onMessage(e) {
@@ -660,21 +693,7 @@
       var cmd = data.cmd;
 
       if (cmd === 'response') {
-        var entry = this._waitingCb[data.to];
-        if (entry) {
-          delete this._waitingCb[data.to];
-          if (entry.resolve) {
-            // Promise mode
-            if (data.result && data.result.error) {
-              entry.reject(data.result);
-            } else {
-              entry.resolve(data.result);
-            }
-          } else if (entry.cb) {
-            // Callback mode  - pass result as-is (no rejection)
-            entry.cb(data.result);
-          }
-        }
+        this._onResponse(data);
       } else if (cmd === 'wrapperReady') {
         this._sendRaw({ cmd: 'innerReady', params: {} });
       } else if (cmd === 'ping') {
@@ -697,9 +716,7 @@
       this.next_message_id = this._nextId; // CoffeeScript compat
       this._nextId++;
 
-      if (this._target) {
-        this._target.postMessage(message, '*');
-      }
+      this._postToWrapper(message);
 
       if (cb) {
         this._waitingCb[message.id] = { cb: cb };
@@ -711,8 +728,14 @@
     _sendRaw(message) {
       message.wrapper_nonce = this._wrapperNonce;
       message.id = this._nextId++;
-      if (this._target) {
-        this._target.postMessage(message, '*');
+      this._postToWrapper(message);
+    }
+
+    _postToWrapper(message) {
+      if (!this._target) return;
+      // Only the parent at the matching origin receives the message.
+      for (const origin of this._wrapperOrigins) {
+        this._target.postMessage(message, origin);
       }
     }
 
@@ -723,13 +746,11 @@
       return Promise.resolve();
     }
 
-    _emit(event) {
+    _emit(event, ...args) {
       var listeners = this._listeners[event];
       if (!listeners) return;
-      var args = [];
-      for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
-      for (var j = 0; j < listeners.length; j++) {
-        listeners[j].apply(this, args);
+      for (const listener of listeners) {
+        listener.call(this, ...args);
       }
     }
   }
@@ -747,7 +768,7 @@
   // same object as the UMD window.epixFrame) and, for 1.0.x code, can still be
   // called: `epixFrame()` returns that instance. The instance is created on the
   // first property access or call, not at import.
-  var epixFrame = new Proxy(() => {}, {
+  const epixFrame = new Proxy(() => {}, {
     apply: function () {
       return getEpixFrame();
     },
