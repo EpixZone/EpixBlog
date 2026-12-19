@@ -158,6 +158,21 @@ const server = http.createServer((req, res) => {
       }
     }
     console.log("PASS xID controls align below the blog title on desktop and mobile");
+    await reset(375);
+    await page.evaluate(() => {
+      const el = $(".post.template").clone().removeClass("template").appendTo(".posts");
+      Page.applyPostdata(el, {
+        post_id: 42, posting_xid: "alice.epix", title: "<b>A title</b>", date_published: 12345678,
+        body: "**Markdown** <button data-editable='title'>edit</button> <a onclick='bad()' href='javascript:bad()'>link</a>"
+      });
+      Page.addInlineEditors(el);
+    });
+    const post = page.locator(".posts .xid-post");
+    assert.equal(await post.locator(".posting-xid").innerText(), "alice.epix");
+    assert.equal(await post.locator(".title").innerText(), "<b>A title</b>");
+    assert.equal(await post.locator(".body strong").innerText(), "Markdown");
+    assert.equal(await post.locator("button, [onclick], .body a[href], .body [data-editable]").count(), 0);
+    console.log("PASS xID posts render safe Markdown and never expose owner editing tools");
     await reset();
     assert.equal(await page.locator(".editable-edit:visible").count(), 3, "one pencil per post and profile");
     assert.equal(await page.locator("#post_1 > .editable-edit").evaluate(el => {

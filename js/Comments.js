@@ -36,21 +36,24 @@
       if (!type) type = "show";
       if (!cb) cb = false;
       var self = this;
-      var query = "SELECT comment.*, json_content.json_id AS content_json_id, keyvalue.value AS cert_user_id, json.directory, " +
-        "(SELECT COUNT(*) FROM comment_vote WHERE comment_vote.comment_uri = comment.post_id || '@' || json.directory)+1 AS votes " +
-        "FROM comment " +
-        "LEFT JOIN json USING (json_id) " +
-        "LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') " +
-        "LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') " +
+      var query = "SELECT comment.*, " +
+        "(SELECT COUNT(*) FROM comment_vote WHERE comment_vote.comment_uri = comment.post_id || '@' || comment.directory)+1 AS votes " +
+        "FROM " + Page.visibleComments + " " +
         "WHERE comment.blog_post_id = " + this.post_id + " ORDER BY date_added DESC";
 
       Page.queryRows(query, function(comments) {
         $("#Comments_header").text(comments.length + (comments.length > 1 ? " Comments:" : " Comment:"));
+        const displayed = new Set();
         for (var i = 0; i < comments.length; i++) {
           var comment = comments[i];
           var user_address = comment.directory.replace("users/", "");
           var comment_address = comment.post_id + "_" + user_address;
+          displayed.add("comment_" + comment_address);
           var elem = $(document.getElementById("comment_" + comment_address));
+          if (comment.archived && elem.is("[data-object]:not(.editing-object)")) {
+            elem.remove();
+            elem = $();
+          }
           if (elem.length === 0) {
             elem = $(".comment.template").clone().removeClass("template").attr("id", "comment_" + comment_address).data("post_id", self.post_id);
             if (type !== "noanim") {
@@ -63,6 +66,9 @@
           self.applyCommentData(elem, comment);
           elem.appendTo(".comments");
         }
+        $(".comments .comment:not(.template,.editing-object)").each(function() {
+          if (!displayed.has(this.id)) $(this).remove();
+        });
         setTimeout(function() {
           Page.addInlineEditors(".comments");
         }, 1000);
@@ -94,7 +100,7 @@
 
       $(".added", elem).text(Time.since(comment.date_added)).attr("title", Time.date(comment.date_added, "long"));
       // Add inline editor
-      if (user_address === (Page.site_info.xid_directory || Page.site_info.auth_address)) {
+      if (!comment.archived && user_address === (Page.site_info.xid_directory || Page.site_info.auth_address)) {
         $(elem).attr("data-object", "Comment:" + comment.post_id).attr("data-deletable", "yes");
         $(".comment-body", elem).attr("data-editable", "body").data("content", comment.body);
       }

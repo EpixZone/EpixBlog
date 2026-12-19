@@ -1,7 +1,54 @@
 (function() {
   var EpixFrame = window.EpixFrame;
 
+  // Join against the owner-signed include, never a user-provided author field.
+  // Keep data.json IDs authoritative so a colliding record cannot replace a
+  // legacy post, claim its comments or change its permalink.
+  const postingXid = "SELECT value FROM keyvalue JOIN json USING (json_id) WHERE directory = 'users' AND file_name = 'content.json' AND key = 'posting_xid'";
+  const ownerRules = "j.directory = 'users' AND j.file_name = 'content.json'";
+  const visiblePosts = "(SELECT post.*, NULL AS posting_xid FROM post UNION ALL " +
+    "SELECT a.* FROM archived_post AS a JOIN json AS j USING (json_id) WHERE " + ownerRules + " " +
+    "AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = a.post_id) UNION ALL " +
+    "SELECT p.*, substr(j.directory, 7) AS posting_xid FROM xid_post AS p JOIN json AS j USING (json_id) " +
+    "WHERE j.file_name = 'posts.json' AND j.directory = 'users/' || (" + postingXid + ") " +
+    "AND p.post_id BETWEEN 1 AND 9007199254740991 AND p.title IS NOT NULL AND p.body IS NOT NULL " +
+    "AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = p.post_id) " +
+    "AND NOT EXISTS (SELECT 1 FROM archived_post WHERE archived_post.post_id = p.post_id)) AS post";
+
+  // Revoking posts.json can invalidate the author's entire old user manifest.
+  // The raw ID index includes tombstones. An edit or deletion supersedes just
+  // that reply, even when a new device only has part of the original thread.
+  const visibleComments = "(SELECT c.*, j.directory, k.value AS cert_user_id, 0 AS archived FROM comment AS c " +
+    "JOIN json AS j USING (json_id) " +
+    "LEFT JOIN json AS info ON info.directory = j.directory AND info.file_name = 'content.json' " +
+    "LEFT JOIN keyvalue AS k ON k.json_id = info.json_id AND k.key = 'cert_user_id' UNION ALL " +
+    "SELECT a.*, 1 AS archived FROM archived_comment AS a JOIN json AS j USING (json_id) WHERE " + ownerRules + " " +
+    "AND NOT EXISTS (SELECT 1 FROM comment_record AS r JOIN json AS src USING (json_id) " +
+    "WHERE src.directory = a.directory AND r.post_id = a.post_id)) AS comment";
+
   class EpixBlog extends EpixFrame {
+    get visibleComments() {
+      return visibleComments;
+    }
+
+    async postingHistory(name, declared) {
+      const [grant, posts, comments] = await Promise.all([
+        this.cmd("dbQuery", ["SELECT access.value, files.file_name FROM (" + postingXid + ") AS access " +
+          "LEFT JOIN json AS files ON files.directory = 'users/' || access.value"]),
+        this.cmd("dbQuery", ["SELECT post_id, title, body, date_published, posting_xid FROM " +
+          visiblePosts + " WHERE posting_xid = (" + postingXid + ")"]),
+        this.cmd("dbQuery", ["SELECT post_id, blog_post_id, body, date_added, directory, cert_user_id FROM " +
+          visibleComments + " WHERE directory = 'users/' || (" + postingXid + ")"])
+      ]);
+      const indexed = new Set(Array.isArray(grant) ? grant.map(row => row.file_name) : []);
+      const pending = ["posts.json", "comments.json"].some(file => declared?.[file] && !indexed.has(file));
+      if (pending || grant?.[0]?.value !== name || !Array.isArray(posts) || !Array.isArray(comments) ||
+          posts.some(post => post.posting_xid !== name) || comments.some(comment => comment.directory !== "users/" + name)) {
+        throw new Error("Could not verify the posting history. Sync the blog and try again.");
+      }
+      return {posts, comments, liveComments: indexed.has("comments.json")};
+    }
+
     init() {
       this.data = null;
       this.site_info = null;
@@ -9,6 +56,7 @@
       this.page = 1;
       this.my_post_votes = {};
       this.initial_load = true;
+      this.authors = new BlogAuthors(this);
       if (window.BlogLogo && document.querySelector(".blog-logo-controls") && document.querySelector(".avatar-link img.avatar")) {
         this.blogLogo = new BlogLogo(this);
       }
@@ -33,7 +81,7 @@
 
       // Editable items on own site
       $.when(this.event_page_load, this.event_site_info).done(function() {
-        if (self.site_info.settings.own || self.data.demo) {
+        if (self.canEditBlog()) {
           self.addInlineEditors();
           self.checkPublishbar();
           $(".posts .button.new").css("display", "inline-block");
@@ -62,15 +110,18 @@
 
     initFollowButton() {
       this.follow = new Follow($(".feed-follow"));
-      this.follow.addFeed("Posts", "SELECT post_id AS event_uri, 'post' AS type, date_published AS date_added, title AS title, body AS body, '?Post:' || post_id AS url FROM post", true);
+      this.follow.addFeed("Posts", "SELECT post_id AS event_uri, 'post' AS type, date_published AS date_added, title AS title, body AS body, '?Post:' || post_id AS url FROM " + visiblePosts, true);
 
+      const commentFeed = " AS type, date_added, post.title AS title, comment.cert_user_id || ': ' || comment.body AS body, " +
+        "'?Post:' || comment.blog_post_id AS url FROM " + visibleComments + " JOIN " + visiblePosts + " ON comment.blog_post_id = post.post_id";
       if (Page.site_info.cert_user_id) {
         var user_dir = Page.site_info.xid_directory || Page.site_info.auth_address;
         var username = User.xid_name || user_dir;
-        this.follow.addFeed("Username mentions", "SELECT 'mention' AS type, date_added, post.title AS title, keyvalue.value || ': ' || comment.body AS body, '?Post:' || comment.blog_post_id AS url FROM comment LEFT JOIN json USING (json_id) LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') LEFT JOIN post ON (comment.blog_post_id = post.post_id) WHERE comment.body LIKE '%[" + username + "%' OR comment.body LIKE '%@" + username + "%'", true);
+        this.follow.addFeed("Username mentions", "SELECT 'mention'" + commentFeed +
+          " WHERE comment.body LIKE '%[" + username + "%' OR comment.body LIKE '%@" + username + "%'", true);
       }
 
-      this.follow.addFeed("Comments", "SELECT 'comment' AS type, date_added, post.title AS title, keyvalue.value || ': ' || comment.body AS body, '?Post:' || comment.blog_post_id AS url FROM comment LEFT JOIN json USING (json_id) LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') LEFT JOIN post ON (comment.blog_post_id = post.post_id)");
+      this.follow.addFeed("Comments", "SELECT 'comment'" + commentFeed);
       this.follow.init();
     }
 
@@ -92,7 +143,8 @@
       if (query === "old") {
         query = "SELECT key, value FROM json LEFT JOIN keyvalue USING (json_id) WHERE path = 'data.json'";
       } else {
-        query = "SELECT key, value FROM json LEFT JOIN keyvalue USING (json_id) WHERE directory = '' AND file_name = 'data.json'";
+        query = "SELECT key, value FROM json LEFT JOIN keyvalue USING (json_id) WHERE directory = '' AND file_name = 'data.json' " +
+          "UNION ALL SELECT 'posting_xid', (" + postingXid + ")";
       }
       this.queryRows(query, function(res) {
         self.data = {};
@@ -109,6 +161,7 @@
         // Re-evaluate against the data that just loaded, so a bar shown
         // from a stale mid-update read converges instead of sticking.
         self.blogLogo?.refresh();
+        self.authors?.refresh();
         self.checkPublishbar();
         if (cb) cb();
       });
@@ -118,30 +171,20 @@
       if (!type) type = "show";
       if (!cb) cb = false;
       var self = this;
-      var query = "SELECT comment.*, json_content.json_id AS content_json_id, keyvalue.value AS cert_user_id, json.directory, post.title AS post_title " +
-        "FROM comment " +
-        "LEFT JOIN json USING (json_id) " +
-        "LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') " +
-        "LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') " +
-        "LEFT JOIN post ON (comment.blog_post_id = post.post_id) " +
+      var query = "SELECT comment.*, post.title AS post_title FROM " + visibleComments + " " +
+        "JOIN " + visiblePosts + " ON (comment.blog_post_id = post.post_id) " +
         "WHERE post.title IS NOT NULL " +
         "ORDER BY date_added DESC LIMIT 3";
 
       this.queryRows(query, function(res) {
-        if (res.length) {
-          $(".lastcomments").css("display", "block");
-          res.reverse();
-        }
+        $(".lastcomments .lastcomment:not(.template)").remove();
+        $(".lastcomments").toggle(res.length > 0);
+        res.reverse();
         for (var i = 0; i < res.length; i++) {
           var lastcomment = res[i];
-          var elem = $("#lastcomment_" + lastcomment.json_id + "_" + lastcomment.post_id);
-          if (elem.length === 0) {
-            elem = $(".lastcomment.template").clone().removeClass("template").attr("id", "lastcomment_" + lastcomment.json_id + "_" + lastcomment.post_id);
-            if (type !== "noanim") {
-              elem.cssSlideDown();
-            }
-            elem.prependTo(".lastcomments ul");
-          }
+          var elem = $(".lastcomment.template").clone().removeClass("template");
+          if (type !== "noanim") elem.cssSlideDown();
+          elem.prependTo(".lastcomments ul");
           self.applyLastcommentdata(elem, lastcomment);
         }
         if (cb) cb();
@@ -227,7 +270,7 @@
 
     pagePost() {
       var self = this;
-      this.cmd("dbQuery", ["SELECT *, (SELECT COUNT(*) FROM post_vote WHERE post_vote.post_id = post.post_id) AS votes FROM post WHERE post_id = " + this.post_id + " LIMIT 1"], function(res) {
+      this.cmd("dbQuery", ["SELECT *, (SELECT COUNT(*) FROM post_vote WHERE post_vote.post_id = post.post_id) AS votes FROM " + visiblePosts + " WHERE post_id = " + this.post_id + " LIMIT 1"], function(res) {
         var parse_res = function(res) {
           if (res.length) {
             var post = res[0];
@@ -259,7 +302,7 @@
         };
 
         if (!Array.isArray(res)) {
-          self.queryRows("SELECT *, -1 AS votes FROM post WHERE post_id = " + self.post_id + " LIMIT 1", parse_res);
+          self.queryRows("SELECT *, -1 AS votes FROM " + visiblePosts + " WHERE post_id = " + self.post_id + " LIMIT 1", parse_res);
         } else {
           parse_res(res);
         }
@@ -271,8 +314,8 @@
       var limit = 15;
       var query = "SELECT post.*, COUNT(comment.post_id) AS comments, " +
         "(SELECT COUNT(*) FROM post_vote WHERE post_vote.post_id = post.post_id) AS votes " +
-        "FROM post " +
-        "LEFT JOIN comment ON (comment.blog_post_id = post.post_id) " +
+        "FROM " + visiblePosts + " " +
+        "LEFT JOIN " + visibleComments + " ON (comment.blog_post_id = post.post_id) " +
         "GROUP BY post.post_id " +
         "ORDER BY date_published DESC " +
         "LIMIT " + ((this.page - 1) * limit) + ", " + (limit + 1);
@@ -301,7 +344,9 @@
           self.pageLoaded();
           self.log("Posts loaded in", ((+(new Date)) - s), "ms");
 
-          $(".posts .new").off("click").on("click", function() {
+          $(".posts .new").off("click").on("click", function(event) {
+            event.preventDefault();
+            if (!self.canEditBlog()) return;
             self.cmd("fileGet", ["data/data.json"], function(res) {
               var data = JSON.parse(res);
               data.post.unshift({
@@ -320,14 +365,13 @@
 
               self.writeData(data);
             });
-            return false;
           });
         };
 
         if (!Array.isArray(res)) {
           var query2 = "SELECT post.*, COUNT(comment.post_id) AS comments, -1 AS votes " +
-            "FROM post " +
-            "LEFT JOIN comment ON (comment.blog_post_id = post.post_id) " +
+            "FROM " + visiblePosts + " " +
+            "LEFT JOIN " + visibleComments + " ON (comment.blog_post_id = post.post_id) " +
             "GROUP BY post.post_id " +
             "ORDER BY date_published DESC " +
             "LIMIT " + ((self.page - 1) * limit) + ", " + (limit + 1);
@@ -358,7 +402,7 @@
     addInlineEditors(parent) {
       this.logStart("Adding inline editors");
       var elems = $("[data-editable]", parent).filter(function() {
-        return !$(this).closest(".template, .meditor").length;
+        return !$(this).closest(".template, .meditor, .xid-post").length;
       });
       for (var i = 0; i < elems.length; i++) {
         var elem = $(elems[i]);
@@ -387,6 +431,10 @@
           img_elem.onload();
         }
       });
+    }
+
+    canEditBlog() {
+      return !!(this.site_info?.settings?.own || this.site_info?.privatekey || this.data?.demo);
     }
 
     checkPublishbar() {
@@ -434,10 +482,15 @@
 
     applyPostdata(elem, post, full) {
       if (elem.hasClass("editing-object")) return;
-      if (!full) full = false;
       var title_hash = post.title.replace(/[#?& ]/g, "+").replace(/[+]+/g, "+");
       elem.data("object", "Post:" + post.post_id);
-      $(".title .editable", elem).html(post.title).attr("href", "?Post:" + post.post_id + ":" + title_hash).data("content", post.title);
+      const byXid = !!post.posting_xid;
+      elem.toggleClass("xid-post", byXid);
+      $(".posting-xid", elem).text(post.posting_xid || "").prop("hidden", !byXid);
+      const title = $(".title .editable", elem);
+      if (byXid) title.text(post.title);
+      else title.html(post.title);
+      title.attr("href", "?Post:" + post.post_id + ":" + title_hash).data("content", post.title);
       var date_published = Time.since(post.date_published || (+(new Date)) / 1000);
       post.body = post.body.replace(/^\* \* \*/m, "---");
       if (post.body.match(/^---/m)) {
@@ -468,17 +521,23 @@
         $(".like", elem).addClass("active");
       }
 
-      var body;
-      if (full) {
-        body = post.body;
-      } else {
-        body = post.body.replace(/^([\s\S]*?)\n---\n[\s\S]*$/, "$1");
-      }
+      this.renderPostBody(elem, post, full, byXid);
+    }
 
-      if ($(".body", elem).data("content") !== post.body) {
-        $(".body", elem).html(Text.renderMarked(body)).data("content", post.body);
-        this.addImageZoom(elem);
-      }
+    renderPostBody(elem, post, full, byXid) {
+      const target = $(".body", elem);
+      if (target.data("content") === post.body && target.data("by-xid") === byXid) return;
+      const body = full ? post.body : post.body.split("\n---\n", 1)[0];
+      const rendered = Text.renderMarked(body);
+      // Delegates can author Markdown but cannot add scripts, controls or
+      // data-editable attributes to an owner's page.
+      const html = byXid ? DOMPurify.sanitize(rendered, {
+        ALLOWED_TAGS: ["p", "h1", "h2", "h3", "h4", "h5", "h6", "br", "strong", "em", "del",
+          "ol", "ul", "li", "table", "tr", "th", "td", "thead", "tbody", "hr", "blockquote", "code", "pre", "a", "img"],
+        ALLOWED_ATTR: ["href", "src", "alt", "title"], ALLOW_DATA_ATTR: false
+      }) : rendered;
+      target.html(html).data("content", post.body).data("by-xid", byXid);
+      this.addImageZoom(elem);
     }
 
     setLoadingProgress(percent, label) {
@@ -718,6 +777,10 @@
 
     writeBlogData(data, cb) {
       var self = this;
+      if (!this.canEditBlog()) {
+        if (cb) cb(false);
+        return;
+      }
       if (!cb) cb = null;
       if (!data) {
         return this.log("Data missing");
@@ -738,6 +801,10 @@
 
     writeData(data, cb) {
       var self = this;
+      if (!this.canEditBlog()) {
+        if (cb) cb(false);
+        return;
+      }
       if (!data) return this.log("Data missing");
       this.writeBlogData(data, cb);
       // Updating title in content.json
@@ -846,11 +913,18 @@
         if (this.recordPath(collection) !== recordPath || this.site_info.auth_address !== info.auth_address) {
           throw new Error("The selected identity changed. Please try again.");
         }
-        const signed = await this.cmd("recordSign", [record]);
+        const signed = await this.cmd("recordSign", collection === "posts.json" ? [record, recordPath] : [record]);
+        if (this.site_info.auth_address !== info.auth_address || this.recordPath(collection) !== recordPath ||
+            (collection === "posts.json" && (!this.authors.canPost() || signed?.author !== info.auth_address))) {
+          throw new Error("Posting access or the selected identity changed. Please try again.");
+        }
         if (!signed?.sign) throw new Error("Could not sign the record with the selected identity.");
         const container = {record_format: "epix-orset-1", post: [signed]};
         const written = await this.cmd("fileWrite", [recordPath, Text.jsonEncode(container)]);
         if (written !== "ok") throw new Error("Could not write the signed record.");
+        if (this.site_info.auth_address !== info.auth_address || this.recordContentPath() !== contentPath) {
+          throw new Error("The selected identity changed. Please try again.");
+        }
         const published = await this.cmd("sitePublish", {inner_path: contentPath});
         if (published !== "ok") throw new Error("Could not sign and publish the changes.");
         saved = true;
@@ -860,6 +934,7 @@
         this.cmd("wrapperNotification", ["error", $("<span>").text(detail).html()]);
       }
       if (cb) cb(saved);
+      return saved;
     }
 
     // Build + sign a NEW version of an existing record (an edit or a tombstone)
@@ -1104,8 +1179,16 @@
       this.checkPublishbar();
     }
 
+    reloadPosts() {
+      $(".posts .xid-post, .lastcomments .lastcomment:not(.template)").remove();
+      this.loadData("new", () => {
+        if ($("body").hasClass("page-main")) this.pageMain();
+        if ($("body").hasClass("page-post")) this.pagePost();
+        this.loadLastcomments();
+      });
+    }
+
     setSiteinfo(site_info) {
-      var self = this;
       var previous = this.site_info;
       var incoming_event = site_info?.event;
       if (previous && site_info) {
@@ -1114,6 +1197,13 @@
       }
       this.site_info = site_info;
       this.blogFavicon?.refresh();
+      if (previous && (previous.settings?.own !== site_info.settings?.own || previous.privatekey !== site_info.privatekey)) {
+        const canEdit = this.canEditBlog();
+        $(".posts .button.new").css("display", canEdit ? "inline-block" : "none");
+        $(".left > .editable-edit, .post > .editable-edit").css("display", canEdit ? "" : "none");
+        this.checkPublishbar();
+      }
+      this.authors?.refresh();
       this.blogLogo?.refresh(incoming_event?.[0] === "file_done" &&
         (incoming_event[1] === "img/avatar.svg" || incoming_event[1] === "content.json"));
       this.event_site_info.resolve(site_info);
@@ -1125,42 +1215,51 @@
         // opening the identity picker just because someone is reading.
         User.checkCert({ prompt: post_page });
       }
-      // Refresh when a user's data.json OR any of their signed-CRDT merge files
-      // (comments/votes) syncs from a peer, so peer-driven changes show live.
-      if (site_info.event && site_info.event[0] === "file_done" && site_info.event[1].match(/.*users.*\/(data|comments|comment_votes|post_votes)\.json$/)) {
-        // A late sync of the current user's OWN data.json may bring legacy items
-        // that still need migrating; retry (idempotent, additive).
-        if (Page.site_info.auth_address && site_info.event[1] === "data/users/" + this.recordUserDir() + "/data.json") {
-          this.migrateRecords();
-        }
-        if ($("body").hasClass("page-post")) {
-          this.pagePost();
-          Comments.loadComments();
-          this.loadLastcomments();
-        }
-        if ($("body").hasClass("page-main")) {
-          RateLimit(500, function() {
-            self.pageMain();
-            self.loadLastcomments();
-          });
-        }
-      } else if (site_info.event && site_info.event[0] === "file_done" && site_info.event[1] === "data/data.json") {
+      if (incoming_event?.[0] === "file_done") this.refreshFile(incoming_event[1]);
+      if (incoming_event?.[0] === "cert_changed" && site_info.cert_user_id) this.refreshIdentity();
+    }
+
+    refreshFile(path) {
+      if (path === "data/users/content.json" || /^data\/users\/[^/]+\/posts\.json$/.test(path)) {
+        this.reloadPosts();
+        return;
+      }
+      if (path === "data/data.json") {
         this.loadData();
         if ($("body").hasClass("page-main")) this.pageMain();
         if ($("body").hasClass("page-post")) this.pagePost();
-      } else if (site_info.event && site_info.event[0] === "cert_changed" && site_info.cert_user_id) {
-        this.initFollowButton();
-        // The user just connected their xID: their signing key is available, so
-        // run the additive migration for any legacy items.
+        return;
+      }
+      if (!/^data\/users\/[^/]+\/(data|comments|comment_votes|post_votes)\.json$/.test(path)) return;
+      // A late sync of our own data.json may bring legacy items to migrate.
+      if (this.site_info.auth_address && path === "data/users/" + this.recordUserDir() + "/data.json") {
         this.migrateRecords();
-        var mentions_menu_elem = this.follow.feeds["Username mentions"] ? this.follow.feeds["Username mentions"][1] : null;
-        if (mentions_menu_elem) {
-          setTimeout(function() {
-            if (!mentions_menu_elem.hasClass("selected")) {
-              mentions_menu_elem.trigger("click");
-            }
-          }, 100);
-        }
+      }
+      if ($("body").hasClass("page-post")) {
+        this.pagePost();
+        Comments.loadComments();
+        this.loadLastcomments();
+      }
+      if ($("body").hasClass("page-main")) {
+        RateLimit(500, () => {
+          this.pageMain();
+          this.loadLastcomments();
+        });
+      }
+    }
+
+    refreshIdentity() {
+      this.initFollowButton();
+      // The user just connected their xID: their signing key is available, so
+      // run the additive migration for any legacy items.
+      this.migrateRecords();
+      var mentions_menu_elem = this.follow.feeds["Username mentions"] ? this.follow.feeds["Username mentions"][1] : null;
+      if (mentions_menu_elem) {
+        setTimeout(function() {
+          if (!mentions_menu_elem.hasClass("selected")) {
+            mentions_menu_elem.trigger("click");
+          }
+        }, 100);
       }
     }
   }

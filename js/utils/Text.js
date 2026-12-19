@@ -48,8 +48,17 @@
       return text.replace(/[^A-Za-z0-9.]/g, "");
     }
 
+    encodeFile(text) {
+      const bytes = new TextEncoder().encode(text);
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+      }
+      return btoa(binary);
+    }
+
     jsonEncode(obj) {
-      return btoa(unescape(encodeURIComponent(JSON.stringify(obj, undefined, '\t'))));
+      return this.encodeFile(JSON.stringify(obj, undefined, '\t'));
     }
 
     formatUsername(username) {
