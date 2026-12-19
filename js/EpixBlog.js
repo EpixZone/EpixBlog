@@ -227,7 +227,8 @@
       var comment_address = lastcomment.post_id + "_" + lastcomment.directory.replace('users/', '');
       elem.find(".postlink").text(lastcomment.post_title).attr("href", "?Post:" + lastcomment.blog_post_id + ":" + title_hash);
       elem.find(".postlink").off("click").on("click", function() {
-        sessionStorage.setItem("scroll_to_comment", "comment_" + comment_address);
+        // Storage throws inside the node's opaque-origin sandbox; the jump is a nicety.
+        try { sessionStorage.setItem("scroll_to_comment", "comment_" + comment_address); } catch (e) {}
       });
     }
 
@@ -250,11 +251,14 @@
         var comment_match = url.match(/:(comment_[^\s:]+)\s*$/);
         this.scroll_to_comment = comment_match ? comment_match[1] : null;
         if (!this.scroll_to_comment) {
-          var pending = sessionStorage.getItem("scroll_to_comment");
-          if (pending) {
-            this.scroll_to_comment = pending;
-            sessionStorage.removeItem("scroll_to_comment");
-          }
+          // Storage throws inside the node's opaque-origin sandbox; never let it stop routing.
+          try {
+            var pending = sessionStorage.getItem("scroll_to_comment");
+            if (pending) {
+              this.scroll_to_comment = pending;
+              sessionStorage.removeItem("scroll_to_comment");
+            }
+          } catch (e) {}
         }
         this.pagePost();
       } else {
