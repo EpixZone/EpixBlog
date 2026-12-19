@@ -314,8 +314,9 @@
           self.pageLoaded();
           self.log("Posts loaded in", ((+(new Date)) - s), "ms");
 
-          $(".posts .new").off("click").on("click", function() {
-            if (!self.canEditBlog()) return false;
+          $(".posts .new").off("click").on("click", function(event) {
+            event.preventDefault();
+            if (!self.canEditBlog()) return;
             self.cmd("fileGet", ["data/data.json"], function(res) {
               var data = JSON.parse(res);
               data.post.unshift({
@@ -334,7 +335,6 @@
 
               self.writeData(data);
             });
-            return false;
           });
         };
 
@@ -452,7 +452,6 @@
 
     applyPostdata(elem, post, full) {
       if (elem.hasClass("editing-object")) return;
-      if (!full) full = false;
       var title_hash = post.title.replace(/[#?& ]/g, "+").replace(/[+]+/g, "+");
       elem.data("object", "Post:" + post.post_id);
       const byXid = !!post.posting_xid;
@@ -492,25 +491,23 @@
         $(".like", elem).addClass("active");
       }
 
-      var body;
-      if (full) {
-        body = post.body;
-      } else {
-        body = post.body.replace(/^([\s\S]*?)\n---\n[\s\S]*$/, "$1");
-      }
+      this.renderPostBody(elem, post, full, byXid);
+    }
 
-      if ($(".body", elem).data("content") !== post.body) {
-        const rendered = Text.renderMarked(body);
-        // Delegates can author Markdown but cannot add scripts, controls or
-        // data-editable attributes to an owner's page.
-        const html = byXid ? DOMPurify.sanitize(rendered, {
-          ALLOWED_TAGS: ["p", "h1", "h2", "h3", "h4", "h5", "h6", "br", "strong", "em", "del",
-            "ol", "ul", "li", "table", "tr", "th", "td", "thead", "tbody", "hr", "blockquote", "code", "pre", "a", "img"],
-          ALLOWED_ATTR: ["href", "src", "alt", "title"], ALLOW_DATA_ATTR: false
-        }) : rendered;
-        $(".body", elem).html(html).data("content", post.body);
-        this.addImageZoom(elem);
-      }
+    renderPostBody(elem, post, full, byXid) {
+      const target = $(".body", elem);
+      if (target.data("content") === post.body && target.data("by-xid") === byXid) return;
+      const body = full ? post.body : post.body.split("\n---\n", 1)[0];
+      const rendered = Text.renderMarked(body);
+      // Delegates can author Markdown but cannot add scripts, controls or
+      // data-editable attributes to an owner's page.
+      const html = byXid ? DOMPurify.sanitize(rendered, {
+        ALLOWED_TAGS: ["p", "h1", "h2", "h3", "h4", "h5", "h6", "br", "strong", "em", "del",
+          "ol", "ul", "li", "table", "tr", "th", "td", "thead", "tbody", "hr", "blockquote", "code", "pre", "a", "img"],
+        ALLOWED_ATTR: ["href", "src", "alt", "title"], ALLOW_DATA_ATTR: false
+      }) : rendered;
+      target.html(html).data("content", post.body).data("by-xid", byXid);
+      this.addImageZoom(elem);
     }
 
     setLoadingProgress(percent, label) {
@@ -1162,7 +1159,6 @@
     }
 
     setSiteinfo(site_info) {
-      var self = this;
       var previous = this.site_info;
       var incoming_event = site_info?.event;
       if (previous && site_info) {
@@ -1189,47 +1185,51 @@
         // opening the identity picker just because someone is reading.
         User.checkCert({ prompt: post_page });
       }
-      if (incoming_event?.[0] === "file_done" && (incoming_event[1] === "data/users/content.json" ||
-          /^data\/users\/[^/]+\/posts\.json$/.test(incoming_event[1]))) {
+      if (incoming_event?.[0] === "file_done") this.refreshFile(incoming_event[1]);
+      if (incoming_event?.[0] === "cert_changed" && site_info.cert_user_id) this.refreshIdentity();
+    }
+
+    refreshFile(path) {
+      if (path === "data/users/content.json" || /^data\/users\/[^/]+\/posts\.json$/.test(path)) {
         this.reloadPosts();
         return;
       }
-      // Refresh when a user's data.json OR any of their signed-CRDT merge files
-      // (comments/votes) syncs from a peer, so peer-driven changes show live.
-      if (site_info.event && site_info.event[0] === "file_done" && site_info.event[1].match(/.*users.*\/(data|comments|comment_votes|post_votes)\.json$/)) {
-        // A late sync of the current user's OWN data.json may bring legacy items
-        // that still need migrating; retry (idempotent, additive).
-        if (Page.site_info.auth_address && site_info.event[1] === "data/users/" + this.recordUserDir() + "/data.json") {
-          this.migrateRecords();
-        }
-        if ($("body").hasClass("page-post")) {
-          this.pagePost();
-          Comments.loadComments();
-          this.loadLastcomments();
-        }
-        if ($("body").hasClass("page-main")) {
-          RateLimit(500, function() {
-            self.pageMain();
-            self.loadLastcomments();
-          });
-        }
-      } else if (site_info.event && site_info.event[0] === "file_done" && site_info.event[1] === "data/data.json") {
+      if (path === "data/data.json") {
         this.loadData();
         if ($("body").hasClass("page-main")) this.pageMain();
         if ($("body").hasClass("page-post")) this.pagePost();
-      } else if (site_info.event && site_info.event[0] === "cert_changed" && site_info.cert_user_id) {
-        this.initFollowButton();
-        // The user just connected their xID: their signing key is available, so
-        // run the additive migration for any legacy items.
+        return;
+      }
+      if (!/^data\/users\/[^/]+\/(data|comments|comment_votes|post_votes)\.json$/.test(path)) return;
+      // A late sync of our own data.json may bring legacy items to migrate.
+      if (this.site_info.auth_address && path === "data/users/" + this.recordUserDir() + "/data.json") {
         this.migrateRecords();
-        var mentions_menu_elem = this.follow.feeds["Username mentions"] ? this.follow.feeds["Username mentions"][1] : null;
-        if (mentions_menu_elem) {
-          setTimeout(function() {
-            if (!mentions_menu_elem.hasClass("selected")) {
-              mentions_menu_elem.trigger("click");
-            }
-          }, 100);
-        }
+      }
+      if ($("body").hasClass("page-post")) {
+        this.pagePost();
+        Comments.loadComments();
+        this.loadLastcomments();
+      }
+      if ($("body").hasClass("page-main")) {
+        RateLimit(500, () => {
+          this.pageMain();
+          this.loadLastcomments();
+        });
+      }
+    }
+
+    refreshIdentity() {
+      this.initFollowButton();
+      // The user just connected their xID: their signing key is available, so
+      // run the additive migration for any legacy items.
+      this.migrateRecords();
+      var mentions_menu_elem = this.follow.feeds["Username mentions"] ? this.follow.feeds["Username mentions"][1] : null;
+      if (mentions_menu_elem) {
+        setTimeout(function() {
+          if (!mentions_menu_elem.hasClass("selected")) {
+            mentions_menu_elem.trigger("click");
+          }
+        }, 100);
       }
     }
   }

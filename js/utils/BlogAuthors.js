@@ -13,7 +13,8 @@
 
   function setGrant(manifest, name) {
     const users = manifest?.user_contents;
-    if (!users?.cert_signers?.["xid.epix"]?.includes("chain") || !users.permissions) {
+    const signers = users?.cert_signers?.["xid.epix"];
+    if (!Array.isArray(signers) || !signers.includes("chain") || !users.permissions) {
       throw new Error("This blog needs chain-verified xID user rules.");
     }
     const permissions = users.permissions;
@@ -59,7 +60,7 @@
       };
       this.form.onsubmit = event => {
         event.preventDefault();
-        void this.submit();
+        return this.submit();
       };
       this.form.querySelector(".cancel-post").onclick = () => this.close();
     }

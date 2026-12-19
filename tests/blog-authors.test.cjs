@@ -4,7 +4,7 @@ const {readFileSync} = require("node:fs");
 const path = require("node:path");
 const {DatabaseSync} = require("node:sqlite");
 const {test} = require("node:test");
-const vm = require("node:vm");
+
 
 const source = name => readFileSync(path.join(__dirname, "..", name), "utf8");
 const rulesPath = "data/users/content.json";
@@ -23,21 +23,25 @@ function element() {
   };
 }
 
+// node --test isolates this file in its own process. Load the bundled app
+// normally with a stub transport and a fresh page and DOM for each test.
+globalThis.window = {EpixFrame: class { log() {} }, crypto: webcrypto};
+globalThis.$ = () => ({text() { return this; }, html() { return ""; }});
+globalThis.Time = {timestamp: () => 1234};
+globalThis.Text = {encodeFile, jsonEncode: value => encodeFile(JSON.stringify(value))};
+require("../js/utils/BlogAuthors.js");
+require("../js/EpixBlog.js");
+const Blog = window.Page.constructor;
+
 function fixture(owner = false) {
-  const document = element();
-  const $ = () => ({text() { return this; }, html() { return ""; }});
-  const context = vm.createContext({document, $, window: {EpixFrame: class { log() {} }, crypto: webcrypto},
-    Time: {timestamp: () => 1234}, Text: {encodeFile, jsonEncode: value => encodeFile(JSON.stringify(value))}});
-  for (const file of ["js/utils/BlogAuthors.js", "js/EpixBlog.js"]) {
-    vm.runInContext(source(file), context, {filename: file});
-  }
+  globalThis.document = element();
   const calls = [];
-  const page = context.Page = context.window.Page;
+  const page = globalThis.Page = new Blog();
   const store = {raw: rules, confirm: true, allowed: true};
   page.site_info = {auth_address: "device1", xid_directory: "alice.epix", cert_user_id: "alice@xid.epix",
     settings: {own: owner}, privatekey: owner, content: {}, address: "blog"};
   page.data = {posting_xid: owner ? null : "alice.epix"};
-  page.authors = new context.window.BlogAuthors(page);
+  page.authors = new window.BlogAuthors(page);
   const authors = page.authors;
   authors.form.elements = {title: {value: "Hello", focus() {}}, body: {value: "A post"}};
   page.reloadPosts = () => { page.data.posting_xid = JSON.parse(store.raw).posting_xid; };
