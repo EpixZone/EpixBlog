@@ -45,9 +45,11 @@ epix18l0gy59ka9ka89wm9mwsspfmkcv9tvf7g0cs6f/
 
 1. As the blog owner, open **Posting access** in the sidebar or mobile menu. Enter a registered xID such as `alice.epix`, choose **Allow posting**, and confirm to sign and publish the updated rules.
 2. On each device, connect an identity linked to that xID. On the home page choose **Post as alice.epix**, enter the title and Markdown body, and choose **Sign and publish**. Each device uses its own identity key. Keep the blog private key on the owner device.
-3. To stop access, choose **Remove access** and confirm. Replacing or removing an xID hides that xID's posts and related comments once the new rules sync. This does not erase copies held by peers. Existing owner posts stay visible.
+3. Sync the blog, then choose **Remove access** or authorize a different xID. The former author can still comment but cannot publish new posts. Existing posts keep their bylines, links and comment threads.
 
 The owner can authorize one xID at a time. The grant lives in the signed `data/users/content.json` include and permits a `posts.json` merge file in just that xID's directory. The node merges independently signed posts from linked devices. The owner keeps the original **Add new post** and editing controls for `data/data.json`. The xID composer creates new posts only.
+
+When access changes, the owner signs a snapshot of the outgoing author's synced posts and comments in the same update that removes posting permission. New readers can see this history even if the node rejects the former author's old manifest. A later edit or deletion takes precedence over the saved copy of that comment. The snapshot cannot include entries the owner has never received. If a declared file is missing from the index or the rules would exceed the transfer limit, the change stops before writing.
 
 ## Blog logo
 
@@ -60,7 +62,7 @@ Owners can open **Tab icon (favicon)** in the same sidebar to use the current bl
 ## Database
 
 - **File:** `data/epixblog.db`
-- **Tables:** `post`, `xid_post`, `comment`, `comment_vote`, `post_vote`
+- **Tables:** `post`, `xid_post`, `archived_post`, `comment`, `comment_record`, `archived_comment`, `comment_vote`, `post_vote`
 
 ## Tech Stack
 

@@ -11,6 +11,19 @@
     return typeof name === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix$/.test(name);
   }
 
+  // EDX transfers manifests up to 8 MiB. Bound the node's one-space,
+  // ASCII-escaped JSON and leave room for signing metadata.
+  function checkManifestSize(manifest) {
+    const json = JSON.stringify(manifest, null, 1);
+    let bytes = json.length;
+    for (let i = 0; i < json.length; i++) {
+      if (json.charCodeAt(i) >= 127) bytes += 5;
+    }
+    if (bytes > 8 * 1024 * 1024 - 4096) {
+      throw new Error("The posting history is too large to publish in the blog rules. Access has not changed.");
+    }
+  }
+
   function setGrant(manifest, name) {
     const users = manifest?.user_contents;
     const signers = users?.cert_signers?.["xid.epix"];
@@ -106,9 +119,31 @@
         if (!profile || profile.name + "." + profile.tld !== name) throw new Error("Could not verify that xID.");
         action = "Allow all linked devices of " + name + " to publish posts?";
       }
-      const warning = this.page.data.posting_xid ? " Posts by a removed xID will no longer appear." : "";
+      const previous = this.page.data.posting_xid;
+      const warning = previous && previous !== name ?
+        " " + previous + " will no longer be able to publish new posts. Synced posts and comments will stay visible. Make sure this blog is up to date first." : "";
       const answer = await this.page.cmd("wrapperConfirm", [action + warning, "Sign and publish"]);
       return answer === 1 || answer === true;
+    }
+
+    async preserveHistory(manifest) {
+      const name = manifest.posting_xid;
+      if (!validName(name)) throw new Error("Invalid posting xID in the blog rules.");
+      const path = {inner_path: "data/users/" + name + "/content.json", required: false};
+      const child = await this.page.cmd("fileGet", path);
+      const declared = child && JSON.parse(child).files_merged;
+      const {posts, comments, liveComments} = await this.page.postingHistory(name, declared);
+      if (await this.page.cmd("fileGet", path) !== child) {
+        throw new Error("The author's files changed. Sync the blog and try again.");
+      }
+      // Never overwrite a previously signed post, even after reauthorization.
+      const saved = manifest.archived_posts || [];
+      const ids = new Set(saved.map(post => post.post_id));
+      if (posts.length) manifest.archived_posts = saved.concat(posts.filter(post => !ids.has(post.post_id)));
+      if (liveComments) {
+        const others = (manifest.archived_comments || []).filter(comment => comment.directory !== "users/" + name);
+        manifest.archived_comments = others.concat(comments);
+      }
     }
 
     async publishGrant(name, key) {
@@ -117,7 +152,14 @@
       if (!this.isOwner() || (manifest?.posting_xid || null) !== (this.page.data.posting_xid || null)) {
         throw new Error("Posting access changed. Reload the blog before trying again.");
       }
+      if (manifest.posting_xid && manifest.posting_xid !== name) {
+        await this.preserveHistory(manifest);
+        if (await this.page.cmd("fileGet", [rulesPath]) !== raw || !this.isOwner()) {
+          throw new Error("Posting access changed. Reload the blog before trying again.");
+        }
+      }
       setGrant(manifest, name);
+      checkManifestSize(manifest);
       const draft = Text.jsonEncode(manifest);
       if (await this.page.cmd("fileWrite", [rulesPath, draft]) !== "ok") {
         throw new Error("Could not write the blog rules.");

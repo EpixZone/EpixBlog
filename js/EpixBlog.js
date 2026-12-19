@@ -5,13 +5,50 @@
   // Keep data.json IDs authoritative so a colliding record cannot replace a
   // legacy post, claim its comments or change its permalink.
   const postingXid = "SELECT value FROM keyvalue JOIN json USING (json_id) WHERE directory = 'users' AND file_name = 'content.json' AND key = 'posting_xid'";
+  const ownerRules = "j.directory = 'users' AND j.file_name = 'content.json'";
   const visiblePosts = "(SELECT post.*, NULL AS posting_xid FROM post UNION ALL " +
+    "SELECT a.* FROM archived_post AS a JOIN json AS j USING (json_id) WHERE " + ownerRules + " " +
+    "AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = a.post_id) UNION ALL " +
     "SELECT p.*, substr(j.directory, 7) AS posting_xid FROM xid_post AS p JOIN json AS j USING (json_id) " +
     "WHERE j.file_name = 'posts.json' AND j.directory = 'users/' || (" + postingXid + ") " +
     "AND p.post_id BETWEEN 1 AND 9007199254740991 AND p.title IS NOT NULL AND p.body IS NOT NULL " +
-    "AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = p.post_id)) AS post";
+    "AND NOT EXISTS (SELECT 1 FROM post WHERE post.post_id = p.post_id) " +
+    "AND NOT EXISTS (SELECT 1 FROM archived_post WHERE archived_post.post_id = p.post_id)) AS post";
+
+  // Revoking posts.json can invalidate the author's entire old user manifest.
+  // The raw ID index includes tombstones. An edit or deletion supersedes just
+  // that reply, even when a new device only has part of the original thread.
+  const visibleComments = "(SELECT c.*, j.directory, k.value AS cert_user_id, 0 AS archived FROM comment AS c " +
+    "JOIN json AS j USING (json_id) " +
+    "LEFT JOIN json AS info ON info.directory = j.directory AND info.file_name = 'content.json' " +
+    "LEFT JOIN keyvalue AS k ON k.json_id = info.json_id AND k.key = 'cert_user_id' UNION ALL " +
+    "SELECT a.*, 1 AS archived FROM archived_comment AS a JOIN json AS j USING (json_id) WHERE " + ownerRules + " " +
+    "AND NOT EXISTS (SELECT 1 FROM comment_record AS r JOIN json AS src USING (json_id) " +
+    "WHERE src.directory = a.directory AND r.post_id = a.post_id)) AS comment";
 
   class EpixBlog extends EpixFrame {
+    get visibleComments() {
+      return visibleComments;
+    }
+
+    async postingHistory(name, declared) {
+      const [grant, posts, comments] = await Promise.all([
+        this.cmd("dbQuery", ["SELECT access.value, files.file_name FROM (" + postingXid + ") AS access " +
+          "LEFT JOIN json AS files ON files.directory = 'users/' || access.value"]),
+        this.cmd("dbQuery", ["SELECT post_id, title, body, date_published, posting_xid FROM " +
+          visiblePosts + " WHERE posting_xid = (" + postingXid + ")"]),
+        this.cmd("dbQuery", ["SELECT post_id, blog_post_id, body, date_added, directory, cert_user_id FROM " +
+          visibleComments + " WHERE directory = 'users/' || (" + postingXid + ")"])
+      ]);
+      const indexed = new Set(Array.isArray(grant) ? grant.map(row => row.file_name) : []);
+      const pending = ["posts.json", "comments.json"].some(file => declared?.[file] && !indexed.has(file));
+      if (pending || grant?.[0]?.value !== name || !Array.isArray(posts) || !Array.isArray(comments) ||
+          posts.some(post => post.posting_xid !== name) || comments.some(comment => comment.directory !== "users/" + name)) {
+        throw new Error("Could not verify the posting history. Sync the blog and try again.");
+      }
+      return {posts, comments, liveComments: indexed.has("comments.json")};
+    }
+
     init() {
       this.data = null;
       this.site_info = null;
@@ -75,13 +112,16 @@
       this.follow = new Follow($(".feed-follow"));
       this.follow.addFeed("Posts", "SELECT post_id AS event_uri, 'post' AS type, date_published AS date_added, title AS title, body AS body, '?Post:' || post_id AS url FROM " + visiblePosts, true);
 
+      const commentFeed = " AS type, date_added, post.title AS title, comment.cert_user_id || ': ' || comment.body AS body, " +
+        "'?Post:' || comment.blog_post_id AS url FROM " + visibleComments + " JOIN " + visiblePosts + " ON comment.blog_post_id = post.post_id";
       if (Page.site_info.cert_user_id) {
         var user_dir = Page.site_info.xid_directory || Page.site_info.auth_address;
         var username = User.xid_name || user_dir;
-        this.follow.addFeed("Username mentions", "SELECT 'mention' AS type, date_added, post.title AS title, keyvalue.value || ': ' || comment.body AS body, '?Post:' || comment.blog_post_id AS url FROM comment LEFT JOIN json USING (json_id) LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') JOIN " + visiblePosts + " ON (comment.blog_post_id = post.post_id) WHERE comment.body LIKE '%[" + username + "%' OR comment.body LIKE '%@" + username + "%'", true);
+        this.follow.addFeed("Username mentions", "SELECT 'mention'" + commentFeed +
+          " WHERE comment.body LIKE '%[" + username + "%' OR comment.body LIKE '%@" + username + "%'", true);
       }
 
-      this.follow.addFeed("Comments", "SELECT 'comment' AS type, date_added, post.title AS title, keyvalue.value || ': ' || comment.body AS body, '?Post:' || comment.blog_post_id AS url FROM comment LEFT JOIN json USING (json_id) LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') JOIN " + visiblePosts + " ON (comment.blog_post_id = post.post_id)");
+      this.follow.addFeed("Comments", "SELECT 'comment'" + commentFeed);
       this.follow.init();
     }
 
@@ -131,30 +171,20 @@
       if (!type) type = "show";
       if (!cb) cb = false;
       var self = this;
-      var query = "SELECT comment.*, json_content.json_id AS content_json_id, keyvalue.value AS cert_user_id, json.directory, post.title AS post_title " +
-        "FROM comment " +
-        "LEFT JOIN json USING (json_id) " +
-        "LEFT JOIN json AS json_content ON (json_content.directory = json.directory AND json_content.file_name='content.json') " +
-        "LEFT JOIN keyvalue ON (keyvalue.json_id = json_content.json_id AND key = 'cert_user_id') " +
+      var query = "SELECT comment.*, post.title AS post_title FROM " + visibleComments + " " +
         "JOIN " + visiblePosts + " ON (comment.blog_post_id = post.post_id) " +
         "WHERE post.title IS NOT NULL " +
         "ORDER BY date_added DESC LIMIT 3";
 
       this.queryRows(query, function(res) {
-        if (res.length) {
-          $(".lastcomments").css("display", "block");
-          res.reverse();
-        }
+        $(".lastcomments .lastcomment:not(.template)").remove();
+        $(".lastcomments").toggle(res.length > 0);
+        res.reverse();
         for (var i = 0; i < res.length; i++) {
           var lastcomment = res[i];
-          var elem = $("#lastcomment_" + lastcomment.json_id + "_" + lastcomment.post_id);
-          if (elem.length === 0) {
-            elem = $(".lastcomment.template").clone().removeClass("template").attr("id", "lastcomment_" + lastcomment.json_id + "_" + lastcomment.post_id);
-            if (type !== "noanim") {
-              elem.cssSlideDown();
-            }
-            elem.prependTo(".lastcomments ul");
-          }
+          var elem = $(".lastcomment.template").clone().removeClass("template");
+          if (type !== "noanim") elem.cssSlideDown();
+          elem.prependTo(".lastcomments ul");
           self.applyLastcommentdata(elem, lastcomment);
         }
         if (cb) cb();
@@ -285,7 +315,7 @@
       var query = "SELECT post.*, COUNT(comment.post_id) AS comments, " +
         "(SELECT COUNT(*) FROM post_vote WHERE post_vote.post_id = post.post_id) AS votes " +
         "FROM " + visiblePosts + " " +
-        "LEFT JOIN comment ON (comment.blog_post_id = post.post_id) " +
+        "LEFT JOIN " + visibleComments + " ON (comment.blog_post_id = post.post_id) " +
         "GROUP BY post.post_id " +
         "ORDER BY date_published DESC " +
         "LIMIT " + ((this.page - 1) * limit) + ", " + (limit + 1);
@@ -341,7 +371,7 @@
         if (!Array.isArray(res)) {
           var query2 = "SELECT post.*, COUNT(comment.post_id) AS comments, -1 AS votes " +
             "FROM " + visiblePosts + " " +
-            "LEFT JOIN comment ON (comment.blog_post_id = post.post_id) " +
+            "LEFT JOIN " + visibleComments + " ON (comment.blog_post_id = post.post_id) " +
             "GROUP BY post.post_id " +
             "ORDER BY date_published DESC " +
             "LIMIT " + ((self.page - 1) * limit) + ", " + (limit + 1);
