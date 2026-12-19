@@ -3,6 +3,7 @@
 
   const rulesPath = "data/users/content.json";
   const collection = "posts.json";
+  const syncTimeoutMs = 120000;
 
   // EpixNet authenticates each device against the chain for this directory.
   // Only this include is owner-signed. A name in a post or a reader's
@@ -111,7 +112,7 @@
       }
     }
 
-    async confirmGrant(name) {
+    async confirmGrant(name, previous) {
       let action = "Remove xID posting access?";
       if (name !== null) {
         if (!validName(name)) throw new Error("Enter a full xID such as alice.epix.");
@@ -119,11 +120,59 @@
         if (!profile || profile.name + "." + profile.tld !== name) throw new Error("Could not verify that xID.");
         action = "Allow all linked devices of " + name + " to publish posts?";
       }
-      const previous = this.page.data.posting_xid;
       const warning = previous && previous !== name ?
-        " " + previous + " will no longer be able to publish new posts. Synced posts and comments will stay visible. Make sure this blog is up to date first." : "";
+        " EpixBlog will sync first to keep existing posts and comments visible. " + previous + " will then lose access to publish new posts." : "";
       const answer = await this.page.cmd("wrapperConfirm", [action + warning, "Sign and publish"]);
       return answer === 1 || answer === true;
+    }
+
+    async syncHistory(address) {
+      const page = this.page;
+      if (page.site_info.settings?.serving === false) {
+        throw new Error("Resume the blog before changing posting access. It cannot sync while paused.");
+      }
+      const request = page.randNonce();
+      let onUpdate, onDisconnect, timer;
+      try {
+        await new Promise((resolve, reject) => {
+          // "Updated" only acknowledges dispatch. A fast node can send the
+          // completion event before that reply, so listen first and await both.
+          let accepted = false;
+          let completed = false;
+          const fail = () => reject(new Error("Could not sync the blog. Posting access is unchanged. Try again."));
+          onUpdate = (cmd, message) => {
+            const info = message?.params;
+            if (cmd !== "setSiteInfo" || info?.address !== address ||
+                info.update_request_id !== request || info.event?.[0] !== "updated") return;
+            // A completed check with no changes has update_applied === false.
+            if (info.settings?.serving === false || info.content_updated === false ||
+                typeof info.update_applied !== "boolean") return fail();
+            completed = true;
+            if (accepted) resolve();
+          };
+          onDisconnect = fail;
+          page.on("request", onUpdate);
+          page.on("closeWebsocket", onDisconnect);
+          timer = setTimeout(fail, syncTimeoutMs);
+          page.cmd("siteUpdate", {address, update_request_id: request}).then(reply => {
+            if (reply !== "Updated" && reply !== "ok") return fail();
+            accepted = true;
+            if (completed) resolve();
+          }, fail);
+        });
+      } finally {
+        clearTimeout(timer);
+        page.off("request", onUpdate);
+        page.off("closeWebsocket", onDisconnect);
+      }
+    }
+
+    checkOwner(expected) {
+      const info = this.page.site_info;
+      if (!this.isOwner() || info.address !== expected.address || info.auth_address !== expected.owner ||
+          (this.page.data?.posting_xid || null) !== expected.previous) {
+        throw new Error("Posting access or the connected identity changed. Reload the blog before trying again.");
+      }
     }
 
     async preserveHistory(manifest) {
@@ -134,7 +183,7 @@
       const declared = child && JSON.parse(child).files_merged;
       const {posts, comments, liveComments} = await this.page.postingHistory(name, declared);
       if (await this.page.cmd("fileGet", path) !== child) {
-        throw new Error("The author's files changed. Sync the blog and try again.");
+        throw new Error("The author's files changed. Try again to sync the latest posts and comments.");
       }
       // Never overwrite a previously signed post, even after reauthorization.
       const saved = manifest.archived_posts || [];
@@ -146,18 +195,19 @@
       }
     }
 
-    async publishGrant(name, key) {
+    async publishGrant(name, key, expected) {
       const raw = await this.page.cmd("fileGet", [rulesPath]);
       const manifest = JSON.parse(raw);
-      if (!this.isOwner() || (manifest?.posting_xid || null) !== (this.page.data.posting_xid || null)) {
+      if ((manifest?.posting_xid || null) !== expected.previous) {
         throw new Error("Posting access changed. Reload the blog before trying again.");
       }
       if (manifest.posting_xid && manifest.posting_xid !== name) {
         await this.preserveHistory(manifest);
-        if (await this.page.cmd("fileGet", [rulesPath]) !== raw || !this.isOwner()) {
+        if (await this.page.cmd("fileGet", [rulesPath]) !== raw) {
           throw new Error("Posting access changed. Reload the blog before trying again.");
         }
       }
+      this.checkOwner(expected);
       setGrant(manifest, name);
       checkManifestSize(manifest);
       const draft = Text.jsonEncode(manifest);
@@ -186,20 +236,31 @@
       }
       const status = this.controls.querySelector("output");
       status.textContent = "";
+      const expected = {
+        address: this.page.site_info.address,
+        owner: this.page.site_info.auth_address,
+        previous: this.page.data.posting_xid || null
+      };
+      this.controls.disabled = true;
       try {
-        if (!await this.confirmGrant(name)) return;
-        const key = this.page.site_info.privatekey ? "stored" : await this.page.cmd("wrapperPrompt", ["Enter your private key:", "password"]);
-        if (!key || !this.isOwner() || this.controls.disabled) return;
-        this.controls.disabled = true;
-        try {
-          await this.publishGrant(name, key);
-          status.textContent = name ? "Posting enabled for " + name : "Posting access removed.";
-          this.page.reloadPosts();
-        } finally {
-          this.controls.disabled = false;
+        if (!await this.confirmGrant(name, expected.previous)) return;
+        this.checkOwner(expected);
+        if (expected.previous && expected.previous !== name) {
+          status.textContent = "Syncing posts and comments…";
+          await this.syncHistory(expected.address);
+          this.checkOwner(expected);
+          status.textContent = "";
         }
+        const key = this.page.site_info.privatekey ? "stored" : await this.page.cmd("wrapperPrompt", ["Enter your private key:", "password"]);
+        if (!key) return;
+        status.textContent = "Saving posting access…";
+        await this.publishGrant(name, key, expected);
+        status.textContent = name ? "Posting enabled for " + name : "Posting access removed.";
+        this.page.reloadPosts();
       } catch (error) {
         status.textContent = error.message || "Could not update posting access. Try again.";
+      } finally {
+        this.controls.disabled = false;
       }
     }
 

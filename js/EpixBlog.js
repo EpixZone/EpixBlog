@@ -44,7 +44,7 @@
       const pending = ["posts.json", "comments.json"].some(file => declared?.[file] && !indexed.has(file));
       if (pending || grant?.[0]?.value !== name || !Array.isArray(posts) || !Array.isArray(comments) ||
           posts.some(post => post.posting_xid !== name) || comments.some(comment => comment.directory !== "users/" + name)) {
-        throw new Error("Could not verify the posting history. Sync the blog and try again.");
+        throw new Error("Could not verify the posting history. Try again to sync the latest posts and comments.");
       }
       return {posts, comments, liveComments: indexed.has("comments.json")};
     }

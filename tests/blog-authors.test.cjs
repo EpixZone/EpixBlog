@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const {webcrypto} = require("node:crypto");
+const {EventEmitter} = require("node:events");
 const {readFileSync} = require("node:fs");
 const path = require("node:path");
 const {DatabaseSync} = require("node:sqlite");
@@ -25,7 +26,7 @@ function element() {
 
 // node --test isolates this file in its own process. Load the bundled app
 // normally with a stub transport and a fresh page and DOM for each test.
-globalThis.window = {EpixFrame: class { log() {} }, crypto: webcrypto};
+globalThis.window = {EpixFrame: class extends EventEmitter { log() {} }, crypto: webcrypto};
 globalThis.$ = () => ({text() { return this; }, html() { return ""; }});
 globalThis.Time = {timestamp: () => 1234};
 globalThis.Text = {encodeFile, jsonEncode: value => encodeFile(JSON.stringify(value))};
@@ -51,8 +52,16 @@ function fixture(owner = false) {
     return sql.startsWith("SELECT access.value") ? [{value: page.data.posting_xid}] : [];
   };
   store.read = params => params[0] === rulesPath ? store.raw : store.child;
+  store.finish = (request, result = {}) => page.emit("request", "setSiteInfo", {
+    params: {...request, event: ["updated", true], update_applied: false, ...result}
+  });
+  store.update = request => {
+    store.finish(request);
+    return "Updated";
+  };
   page.cmd = async (command, params) => {
     calls.push([command, structuredClone(params)]);
+    if (command === "siteUpdate") return store.update(params);
     if (command === "fileGet") return store.read(params);
     if (command === "dbQuery") return store.query(params[0]);
     if (command === "xidResolve") return {name: params[0].split(".")[0], tld: "epix"};
@@ -328,4 +337,153 @@ test("a snapshot too large to transfer stops before the first write, including e
   assert.match(authors.controls.querySelector("output").textContent, /too large/);
   assert.equal(store.raw, original);
   assert.ok(!calls.some(([cmd]) => cmd === "fileWrite"));
+});
+
+function assertSyncFinished({page, authors}) {
+  assert.equal(authors.controls.disabled, false);
+  assert.equal(page.listenerCount("request"), 0);
+  assert.equal(page.listenerCount("closeWebsocket"), 0);
+}
+
+function holdSync(state, next) {
+  const {store, authors} = state;
+  const started = Promise.withResolvers();
+  store.update = request => {
+    started.resolve(request);
+    return "Updated";
+  };
+  return {started: started.promise, done: authors.configure(next)};
+}
+
+test("first grants, unchanged grants and cancelled changes skip sync", async () => {
+  const {authors, store, calls} = fixture(true);
+  await authors.configure("alice.epix");
+  await authors.configure("alice.epix");
+  store.confirm = false;
+  await authors.configure(null);
+  await authors.configure("beth.epix");
+  assert.equal(JSON.parse(store.raw).posting_xid, "alice.epix");
+  assert.ok(!calls.some(([cmd]) => cmd === "siteUpdate"));
+});
+
+for (const next of [null, "beth.epix"]) {
+  test("waits for the requested sync and includes late records before " + (next ? "replacement" : "removal"), async t => {
+    const state = await publishedBlog(t);
+    const {store, db, calls, authors} = state;
+    calls.length = 0;
+    const {started, done} = holdSync(state, next);
+    const request = await started;
+    assert.equal(request.address, "blog");
+    assert.match(request.update_request_id, /^[a-f0-9]{32}$/);
+    assert.match(authors.controls.querySelector("output").textContent, /Syncing/);
+    assert.equal(authors.controls.disabled, true);
+    await authors.configure(null);
+    store.finish(request, {address: "another-blog"});
+    store.finish(request, {update_request_id: "another-request"});
+    store.finish(request, {event: ["checking"]});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.filter(([cmd]) => cmd === "siteUpdate").length, 1);
+    assert.ok(!calls.some(([cmd]) => ["fileGet", "dbQuery", "fileWrite", "sitePublish"].includes(cmd)));
+
+    db.exec("INSERT INTO xid_post VALUES (3,'Late entry','Just synced',11,3);" +
+      "INSERT INTO comment_record VALUES (104,5); INSERT INTO comment VALUES (104,3,'Late reply',12,6)");
+    store.finish(request, {update_applied: true});
+    await done;
+    const manifest = JSON.parse(store.raw);
+    assert.equal(manifest.posting_xid ?? null, next);
+    assert.ok(manifest.archived_posts.some(row => row.title === "Late entry"));
+    assert.ok(manifest.archived_comments.some(row => row.body === "Late reply" && row.blog_post_id === 3));
+    assert.equal(calls.filter(([cmd]) => cmd === "sitePublish").length, 1);
+    assertSyncFinished(state);
+  });
+}
+
+test("an early unchanged completion still waits for the command reply", async t => {
+  const state = await publishedBlog(t);
+  const {authors, store, calls} = state;
+  calls.length = 0;
+  const reply = Promise.withResolvers();
+  store.update = request => {
+    store.finish(request, {update_applied: false});
+    return reply.promise;
+  };
+  const action = authors.configure(null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!calls.some(([cmd]) => cmd === "fileGet"));
+  reply.resolve("Updated");
+  await action;
+  assert.equal(JSON.parse(store.raw).posting_xid, undefined);
+  assertSyncFinished(state);
+});
+
+test("failed, missing or paused updates never start signing", async t => {
+  const state = await publishedBlog(t);
+  const {authors, page, store, calls} = state;
+  const original = store.raw;
+  page.site_info.privatekey = false;
+  calls.length = 0;
+  page.site_info.settings.serving = false;
+  await authors.configure(null);
+  assert.ok(!calls.some(([cmd]) => cmd === "siteUpdate"));
+  page.site_info.settings.serving = true;
+  for (const update of [
+    () => Promise.reject(new Error("offline")),
+    () => "rejected",
+    request => store.finish(request, {content_updated: false}),
+    request => store.finish(request, {settings: {serving: false}}),
+    request => store.finish(request, {update_applied: undefined}),
+    () => page.emit("closeWebsocket")
+  ]) {
+    store.update = async request => {
+      const result = await update(request);
+      return result === true ? "Updated" : result;
+    };
+    await authors.configure("beth.epix");
+    assert.match(authors.controls.querySelector("output").textContent, /unchanged/);
+    assertSyncFinished(state);
+  }
+  assert.equal(store.raw, original);
+  assert.ok(!calls.some(([cmd]) => ["wrapperPrompt", "fileWrite", "sitePublish"].includes(cmd)));
+});
+
+test("timed out requests cannot complete a retry", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const state = await publishedBlog(t);
+  const {store, calls} = state;
+  calls.length = 0;
+  const first = holdSync(state, null);
+  const oldRequest = await first.started;
+  t.mock.timers.tick(120000);
+  await first.done;
+  assertSyncFinished(state);
+  const retry = holdSync(state, null);
+  const current = await retry.started;
+  assert.notEqual(oldRequest.update_request_id, current.update_request_id);
+  store.finish(oldRequest);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!calls.some(([cmd]) => cmd === "fileWrite"));
+  store.finish(current);
+  await retry.done;
+  assert.equal(calls.filter(([cmd]) => cmd === "fileWrite").length, 1);
+  assertSyncFinished(state);
+});
+
+test("a change of owner, site or authorized xID during sync stops the original action", async t => {
+  for (const change of ["owner", "site", "grant", "rules"]) {
+    const state = await publishedBlog(t);
+    const {page, store, calls} = state;
+    calls.length = 0;
+    const {started, done} = holdSync(state, null);
+    const request = await started;
+    if (change === "owner") page.site_info.auth_address = "device2";
+    if (change === "site") page.site_info.address = "another-blog";
+    if (change === "grant") page.data.posting_xid = "beth.epix";
+    if (change === "rules" || change === "grant") {
+      store.raw = JSON.stringify({...JSON.parse(store.raw), posting_xid: "beth.epix"});
+    }
+    store.finish(request, {update_applied: true});
+    await done;
+    assert.ok(!calls.some(([cmd]) => cmd === "fileWrite"));
+    assertSyncFinished(state);
+  }
 });
